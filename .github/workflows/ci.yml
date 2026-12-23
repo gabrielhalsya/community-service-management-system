@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  php:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: community_service_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test-admin-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d community_service_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+      - name: Provision least-privilege database roles
+        run: |
+          PGPASSWORD=test-admin-password psql -h 127.0.0.1 -U postgres -d community_service_test -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE community_service_app LOGIN PASSWORD 'test-password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          GRANT CONNECT ON DATABASE community_service_test TO community_service_app;
+          GRANT USAGE, CREATE ON SCHEMA public TO community_service_app;
+          CREATE ROLE community_service_analytics LOGIN PASSWORD 'test-rust-password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          GRANT CONNECT ON DATABASE community_service_test TO community_service_analytics;
+          GRANT USAGE ON SCHEMA public TO community_service_analytics;
+          SQL
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: bcmath, ctype, curl, dom, fileinfo, intl, mbstring, openssl, pcntl, pdo_mysql, pdo_pgsql, tokenizer, xml, zip
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: '1.100.1'
+      - name: Install PHP dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Install JavaScript dependencies
+        run: npm install --no-audit --no-fund
+      - name: Prepare application
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          php artisan migrate --force
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: 5432
+          DB_DATABASE: community_service_test
+          DB_USERNAME: community_service_app
+          DB_PASSWORD: test-password
+          NIK_HASH_KEY: test-only-secret-for-ci
+          KK_HASH_KEY: test-only-kk-secret-for-ci
+      - name: Verify Rust database role can read only aggregate view
+        run: |
+          PGPASSWORD=test-rust-password psql -h 127.0.0.1 -U community_service_analytics -d community_service_test -v ON_ERROR_STOP=1 -c "SELECT * FROM analytics_population_summary"
+          if PGPASSWORD=test-rust-password psql -h 127.0.0.1 -U community_service_analytics -d community_service_test -v ON_ERROR_STOP=1 -c "SELECT * FROM residents"; then
+            echo "Analytics role unexpectedly read resident records." >&2
+            exit 1
+          fi
+      - name: Run PHP tests
+        run: php artisan test
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: 5432
+          DB_DATABASE: community_service_test
+          DB_USERNAME: community_service_app
+          DB_PASSWORD: test-password
+          NIK_HASH_KEY: test-only-secret-for-ci
+          KK_HASH_KEY: test-only-kk-secret-for-ci
+      - name: Build frontend assets
+        run: npm run build
+      - name: Prepare Rust dependency lock
+        run: |
+          if [ ! -f services/analytics/Cargo.lock ]; then
+            cargo generate-lockfile --manifest-path services/analytics/Cargo.toml
+          fi
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path services/analytics/Cargo.toml -- --check
+      - name: Test Rust analytics service
+        run: cargo test --locked --manifest-path services/analytics/Cargo.toml
+      - name: Run Rust lints
+        run: cargo clippy --locked --manifest-path services/analytics/Cargo.toml --all-targets -- -D warnings

@@ -1,0 +1,110 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-community_service}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}
+      DB_USERNAME: ${DB_USERNAME:-community_service_app}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      RUST_DB_PASSWORD: ${RUST_DB_PASSWORD:?Set RUST_DB_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      RUST_ANALYTICS_URL: http://analytics:8090
+      LOG_CHANNEL: stderr
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - public_storage:/var/www/html/storage/app/public
+      - public_build:/var/www/html/public/build
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  queue:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      LOG_CHANNEL: stderr
+    command: ["php", "artisan", "queue:work", "database", "--sleep=3", "--tries=3", "--timeout=90"]
+    volumes:
+      - public_storage:/var/www/html/storage/app/public
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      LOG_CHANNEL: stderr
+    command: ["php", "artisan", "schedule:work"]
+    volumes:
+      - public_storage:/var/www/html/storage/app/public
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  nginx:
+    build:
+      context: .
+      dockerfile: docker/nginx/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - public_storage:/var/www/html/storage/app/public:ro
+      - public_build:/var/www/html/public/build:ro
+    depends_on:
+      - app
+
+  analytics:
+    build:
+      context: ./services/analytics
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      BIND_ADDRESS: 0.0.0.0:8090
+      DATABASE_URL: postgres://community_service_analytics:${RUST_DB_PASSWORD:?Set RUST_DB_PASSWORD in .env}@postgres:5432/${DB_DATABASE:-community_service}
+      SERVICE_TOKEN: ${RUST_ANALYTICS_TOKEN:?Set RUST_ANALYTICS_TOKEN in .env}
+      MAX_DB_CONNECTIONS: ${RUST_MAX_DB_CONNECTIONS:-5}
+      RUST_LOG: info
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - "8090"
+
+volumes:
+  postgres_data:
+  public_storage:
+  public_build:
